@@ -1,0 +1,539 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <title>Spatial Gesture Shooter</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background: #000;
+            font-family: 'Segoe UI', sans-serif;
+        }
+
+        canvas {
+            display: block;
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            z-index: 1;
+        }
+
+        #video-container {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            overflow: hidden;
+            z-index: 0;
+            pointer-events: none;
+        }
+
+        #input_video {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            transform: scaleX(-1);
+            /* Mirror effect */
+        }
+
+        #loading-overlay {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: #111;
+            color: #00ff88;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            z-index: 9999;
+            transition: opacity 0.5s ease-out;
+        }
+
+        .spinner {
+            width: 50px;
+            height: 50px;
+            border: 5px solid #333;
+            border-top: 5px solid #00ff88;
+            border-radius: 50%;
+            animation: spin 1s linear infinite;
+            margin-bottom: 20px;
+        }
+
+        @keyframes spin {
+            0% {
+                transform: rotate(0deg);
+            }
+
+            100% {
+                transform: rotate(360deg);
+            }
+        }
+
+        #hud {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 10;
+            pointer-events: none;
+        }
+
+        .score-display {
+            position: absolute;
+            top: 30px;
+            right: 40px;
+            color: #fff;
+            font-size: 2rem;
+            font-weight: 800;
+            text-shadow: 0 0 20px rgba(0, 255, 136, 0.5);
+            letter-spacing: 2px;
+        }
+
+        #error-log {
+            color: #ff4444;
+            font-family: monospace;
+            font-size: 12px;
+            margin-top: 20px;
+            text-align: left;
+            max-width: 80%;
+            white-space: pre-wrap;
+            background: rgba(0, 0, 0, 0.9);
+            padding: 10px;
+            display: none;
+            border: 1px solid #ff4444;
+        }
+    </style>
+
+    <!-- Hard-pinned MediaPipe Hands version -->
+    <script src="https://unpkg.com/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://unpkg.com/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://unpkg.com/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://unpkg.com/@mediapipe/hands@0.4.1646424915/hands.js" crossorigin="anonymous"></script>
+
+    <!-- Three.js (Latest Stable) -->
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js"
+            }
+        }
+    </script>
+</head>
+
+<body>
+
+    <div id="loading-overlay">
+        <div class="spinner"></div>
+        <div>INITIALIZING NEURAL INTERFACE...</div>
+        <div id="loading-status" style="margin-top:10px; opacity:0.7; font-size: 14px;">Loading Models...</div>
+        <div id="error-log"></div>
+    </div>
+
+    <div id="video-container">
+        <video id="input_video" playsinline></video>
+    </div>
+
+    <div id="hud">
+        <div class="score-display">SCORE: <span id="score">0</span></div>
+    </div>
+
+    <script>
+        // --- ERROR HANDLING SYSTEM ---
+        const errorLog = document.getElementById('error-log');
+        function logError(msg) {
+            errorLog.style.display = 'block';
+            errorLog.textContent += `[ERR] ${msg}\n`;
+            console.error(msg);
+        }
+        window.onerror = (msg, src, line, col) => logError(`${msg} (${line}:${col})`);
+        window.addEventListener('unhandledrejection', e => logError(`Unhandled Promise: ${e.reason}`));
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+
+        // --- CONSTANTS & CONFIG ---
+        const MP_VERSION = '0.4.1646424915';
+        const AI_FPS_CAP = 30; // Caps AI to 30 FPS to save CPU for 60 FPS rendering
+        const AI_INTERVAL_MS = 1000 / AI_FPS_CAP;
+
+        const TRIGGER_THRESHOLD = 0.08; // Normalized Euclidean dist (Thumb Tip to Index MCP)
+        const MAGNET_RADIUS = 2.0; // World units for magnetic aim snap
+        const MAX_ENEMIES = 4;
+        const SPAWN_DISTANCE = 15;
+
+        // --- STATE MANAGEMENT ---
+        const state = {
+            score: 0,
+            handDetected: false,
+            indexTipNDC: new THREE.Vector2(), // Normalized Device Coordinates (-1 to 1)
+            isFiring: false,
+            triggerLocked: false, // Prevents machine-gun firing
+            lastAIRun: 0,
+            simReady: false,
+            resourcesLoaded: false
+        };
+
+        // --- SCENE SETUP ---
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 100);
+        camera.position.z = 5;
+
+        const renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        document.body.appendChild(renderer.domElement);
+
+        // Lighting
+        const hemiLight = new THREE.HemisphereLight(0xffffff, 0x444444, 1);
+        scene.add(hemiLight);
+        const dirLight = new THREE.DirectionalLight(0x00ff88, 2);
+        dirLight.position.set(5, 10, 7);
+        scene.add(dirLight);
+
+        // Audio Context
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+
+        // --- VFX SYSTEM ---
+
+        // Laser
+        const laserMat = new THREE.LineBasicMaterial({ color: 0xff0000, linewidth: 2 });
+        const laserGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, -100)]);
+        const laser = new THREE.Line(laserGeo, laserMat);
+        laser.frustumCulled = false; // Always render
+        scene.add(laser);
+
+        // Reticle
+        const reticle = new THREE.Mesh(
+            new THREE.RingGeometry(0.04, 0.06, 32),
+            new THREE.MeshBasicMaterial({ color: 0xff0000, transparent: true, opacity: 0.8, depthTest: false })
+        );
+        reticle.renderOrder = 999;
+        scene.add(reticle);
+
+        // Floating Text Manager
+        const floatingTexts = [];
+
+        function spawnFloatingText(text, position, colorStr) {
+            const canvas = document.createElement('canvas');
+            const ctx = canvas.getContext('2d');
+            canvas.width = 256; canvas.height = 128;
+            ctx.fillStyle = colorStr;
+            ctx.font = "Bold 60px Arial";
+            ctx.textAlign = "center";
+            ctx.fillText(text, 128, 80);
+
+            const tex = new THREE.CanvasTexture(canvas);
+            const mat = new THREE.SpriteMaterial({ map: tex, transparent: true });
+            const sprite = new THREE.Sprite(mat);
+
+            sprite.position.copy(position);
+            sprite.scale.set(3, 1.5, 1);
+
+            scene.add(sprite);
+            floatingTexts.push({ sprite, age: 0 });
+        }
+
+        // --- ENTITY MANAGEMENT ---
+        class Disc extends THREE.Mesh {
+            constructor() {
+                const geo = new THREE.CylinderGeometry(0.8, 0.8, 0.1, 32);
+                const mat = new THREE.MeshPhongMaterial({
+                    color: 0x222222,
+                    emissive: 0x00ff88,
+                    emissiveIntensity: 0.5,
+                    shininess: 100
+                });
+                super(geo, mat);
+
+                this.dx = 0; this.dy = 0; this.dz = 0;
+                this.rotation.x = Math.PI / 2;
+                this.respawn();
+            }
+
+            respawn() {
+                // Spawn on spherical shell
+                const theta = Math.random() * Math.PI * 2;
+                const phi = Math.acos((Math.random() * 2) - 1);
+                const r = SPAWN_DISTANCE;
+
+                this.position.set(
+                    r * Math.sin(phi) * Math.cos(theta),
+                    r * Math.sin(phi) * Math.sin(theta),
+                    r * Math.cos(phi) // Can be positive or negative Z, but we want them in front mostly? 
+                    // Actually request said "spawn randomly around edges". 
+                    // Let's spawn mainly in front (negative Z) to be visible flying towards camera at 0,0,0
+                );
+
+                // Force spawn in front of camera (negative Z)
+                if (this.position.z > -5) this.position.z -= 15;
+
+                // Move towards center 0,0,0
+                const target = new THREE.Vector3(0, 0, 0);
+                const data = target.sub(this.position).normalize().multiplyScalar(0.05 + Math.random() * 0.05);
+                this.dx = data.x; this.dy = data.y; this.dz = data.z;
+            }
+
+            update() {
+                this.position.x += this.dx;
+                this.position.y += this.dy;
+                this.position.z += this.dz;
+                this.rotation.z += 0.1;
+
+                // If passes camera, respawn
+                if (this.position.z > 5) this.respawn();
+            }
+        }
+
+        const enemies = [];
+        for (let i = 0; i < MAX_ENEMIES; i++) {
+            const d = new Disc();
+            scene.add(d);
+            enemies.push(d);
+        }
+
+        // --- MEDIAPIPE LOGIC ---
+        const videoElement = document.getElementById('input_video');
+
+        function onHandResults(results) {
+            try {
+                // If first frame received, unlock game
+                if (!state.resourcesLoaded && results.multiHandLandmarks) {
+                    state.resourcesLoaded = true;
+                    startGameLoop();
+                    document.getElementById('loading-overlay').style.opacity = 0;
+                    setTimeout(() => document.getElementById('loading-overlay').remove(), 500);
+                }
+
+                state.handDetected = false;
+
+                if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                    const landmarks = results.multiHandLandmarks[0];
+                    state.handDetected = true;
+
+                    // 1. Map Landmark 8 (Index Tip)
+                    // Mediapipe: x (0-1), y (0-1). 
+                    // Video is CSS mirrored, so visual x = 1 - rawX.
+                    const rawX = landmarks[8].x;
+                    const rawY = landmarks[8].y;
+
+                    state.indexTipNDC.set(
+                        (1.0 - rawX) * 2 - 1, // 0..1 -> -1..1
+                        - (rawY * 2 - 1)      // 0..1 -> 1..-1 (ThreeJS Y is up)
+                    );
+
+                    // 2. Detect Trigger (Euclidean Distance #4 to #5)
+                    // #4 Thumb Tip, #5 Index MCP
+                    const dx = landmarks[4].x - landmarks[5].x;
+                    const dy = landmarks[4].y - landmarks[5].y;
+                    const dz = landmarks[4].z - landmarks[5].z; // Z is roughly estimated relative to wrist
+
+                    // Simple 2D euclid might be enough/better for robustness, but let's do 3D if avail
+                    // Note: landmarks.z is not always reliable scale-wise vs x/y without coordinate transform.
+                    // Sticking to 2D x/y is safer for "screen space" gesture trigger unless we are using worldLandmarks.
+                    // Request asked for Euclidean Distance. We'll use 2D for stability.
+                    const dist = Math.sqrt(dx * dx + dy * dy);
+
+                    if (dist < TRIGGER_THRESHOLD) {
+                        if (!state.triggerLocked) {
+                            state.isFiring = true;
+                            state.triggerLocked = true;
+                        } else {
+                            state.isFiring = false;
+                        }
+                    } else {
+                        state.triggerLocked = false;
+                        state.isFiring = false;
+                    }
+                }
+            } catch (err) {
+                console.warn("Gesture processing error:", err);
+            }
+        }
+
+        const hands = new Hands({
+            locateFile: (file) => {
+                return `https://unpkg.com/@mediapipe/hands@${MP_VERSION}/${file}`;
+            }
+        });
+
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+
+        hands.onResults(onHandResults);
+
+        // --- CAMERA START ---
+        const cameraUtils = new Camera(videoElement, {
+            onFrame: async () => {
+                const now = performance.now();
+                if (now - state.lastAIRun >= AI_INTERVAL_MS) {
+                    state.lastAIRun = now;
+                    await hands.send({ image: videoElement });
+                }
+            },
+            width: 1280,
+            height: 720
+        });
+
+        // Start Camera but wait for first result to start render loop
+        cameraUtils.start().catch(e => logError("Camera Access Denied: " + e));
+
+
+        // --- MAIN LOGIC ---
+        function startGameLoop() {
+            if (state.simReady) return;
+            state.simReady = true;
+            renderer.setAnimationLoop(render);
+        }
+
+        // Procedural Audio
+        function playSfx(type) {
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            osc.connect(gain);
+            gain.connect(audioCtx.destination);
+
+            if (type === 'hit') {
+                osc.type = 'sawtooth';
+                osc.frequency.setValueAtTime(400, audioCtx.currentTime);
+                osc.frequency.exponentialRampToValueAtTime(100, audioCtx.currentTime + 0.1);
+                gain.gain.setValueAtTime(0.5, audioCtx.currentTime);
+                gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.1);
+                osc.start(); osc.stop(audioCtx.currentTime + 0.1);
+            } else if (type === 'shot') {
+                osc.type = 'square';
+                osc.frequency.setValueAtTime(800, audioCtx.currentTime);
+                osc.frequency.exponentialRampToValueAtTime(100, audioCtx.currentTime + 0.15);
+                gain.gain.setValueAtTime(0.2, audioCtx.currentTime);
+                gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.15);
+                osc.start(); osc.stop(audioCtx.currentTime + 0.15);
+            }
+        }
+
+        const raycaster = new THREE.Raycaster();
+
+        function render() {
+            // Update Enemies
+            enemies.forEach(e => e.update());
+
+            // Floating Text Update
+            for (let i = floatingTexts.length - 1; i >= 0; i--) {
+                const ft = floatingTexts[i];
+                ft.age += 0.016; // Assumption 60fps
+                ft.sprite.position.y += 0.02;
+                ft.sprite.material.opacity = 1 - ft.age;
+                if (ft.age >= 1) {
+                    scene.remove(ft.sprite);
+                    ft.sprite.material.map.dispose();
+                    ft.sprite.material.dispose();
+                    floatingTexts.splice(i, 1);
+                }
+            }
+
+            // Raycasting & Aiming
+            if (state.handDetected) {
+                raycaster.setFromCamera(state.indexTipNDC, camera);
+
+                // Magnetic Snap
+                // Find closest DISC to the RAY
+                let closestDisc = null;
+                let minDistance = Infinity;
+
+                enemies.forEach(disc => {
+                    // Distance from infinite line to point
+                    // ray.distanceSqToPoint( point )
+                    const distSq = raycaster.ray.distanceSqToPoint(disc.position);
+                    if (distSq < (MAGNET_RADIUS * MAGNET_RADIUS)) {
+                        if (distSq < minDistance) {
+                            minDistance = distSq;
+                            closestDisc = disc;
+                        }
+                    }
+                });
+
+                // Laser Endpoint
+                let targetPoint = new THREE.Vector3();
+                raycaster.ray.at(50, targetPoint); // Default long laser
+
+                if (closestDisc) {
+                    // SNAP!
+                    targetPoint.copy(closestDisc.position);
+                    laser.material.color.setHex(0x00ff00); // Locked Color
+                    reticle.material.color.setHex(0x00ff00);
+                } else {
+                    laser.material.color.setHex(0xff0000); // Idle Color
+                    reticle.material.color.setHex(0xff0000);
+                }
+
+                // Update Laser Buffer
+                // Start from "Hand" (Unproject NDC at near plane, moved down slightly)
+                const startVec = new THREE.Vector3(state.indexTipNDC.x, state.indexTipNDC.y, 0.5).unproject(camera);
+                startVec.y -= 0.5; // Offset visual origin
+
+                const pos = laser.geometry.attributes.position.array;
+                pos[0] = startVec.x; pos[1] = startVec.y; pos[2] = startVec.z;
+                pos[3] = targetPoint.x; pos[4] = targetPoint.y; pos[5] = targetPoint.z;
+                laser.geometry.attributes.position.needsUpdate = true;
+
+                // Reticle at target depth
+                reticle.position.copy(targetPoint);
+                reticle.lookAt(camera.position); // Always face cam
+
+                // FIRING LOGIC
+                if (state.isFiring) {
+                    state.isFiring = false; // Consumption of event
+                    playSfx('shot');
+
+                    if (closestDisc) {
+                        playSfx('hit');
+                        spawnFloatingText("HIT", closestDisc.position.clone(), "#00ff00");
+                        state.score += 100;
+                        document.getElementById('score').innerText = state.score;
+                        closestDisc.respawn();
+                    } else {
+                        // Spawn MISS text at arbitrary distance
+                        const missPos = targetPoint.clone();
+                        // Pull it back a bit so it's not clipped
+                        missPos.lerp(camera.position, 0.1);
+                        spawnFloatingText("MISS", missPos, "#ff0000");
+                    }
+                }
+
+            } else {
+                // Hide laser/reticle if no hand
+                laser.material.color.setHex(0x333333);
+                const pos = laser.geometry.attributes.position.array;
+                pos[0] = 0; pos[1] = -5; pos[2] = 0;
+                pos[3] = 0; pos[4] = -5; pos[5] = 0;
+                laser.geometry.attributes.position.needsUpdate = true;
+                reticle.position.set(0, 0, 100);
+            }
+
+            renderer.render(scene, camera);
+        }
+
+        // Resize Handler
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+    </script>
+</body>
+
+</html>
